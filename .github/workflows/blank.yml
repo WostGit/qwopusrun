@@ -15,7 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Build variants (kept from original)
           - build_name: native
             cmake_flags: "-DGGML_NATIVE=ON -DGGML_OPENBLAS=OFF"
             model_size: 2B
@@ -28,10 +27,11 @@ jobs:
             cmake_flags: "-DGGML_NATIVE=OFF -DGGML_OPENBLAS=ON"
             model_size: 2B
             repo: Jackrong/Qwen3.5-2B-Claude-4.6-Opus-Reasoning-Distilled-GGUF
+
     env:
       BUILD_DIR: build
       HF_HUB_ENABLE_HF_TRANSFER: "1"
-      MODEL_REPO: ${{ matrix.repo }}   # now matrix-driven
+      MODEL_REPO: ${{ matrix.repo }}
       AUDIT_DIR: privacy_audit_results
 
     steps:
@@ -44,7 +44,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential ninja-build git jq python3 python3-pip ca-certificates cmake clang-15 llvm-15 libopenblas-dev
 
       - name: Pre-flight hardware audit (AVX2 + F16C + 8GiB contiguous)
-        run: |  # (unchanged from original)
+        run: |
           lscpu
           flags="$(lscpu | awk -F: '/Flags/ {print $2}')"
           echo "CPU Flags:${flags}"
@@ -66,7 +66,7 @@ jobs:
           PY
 
       - name: Dynamic dependency scan + HF CLI
-        run: |  # (unchanged + HF upgrade)
+        run: |
           cmake_ver="$(cmake --version | awk 'NR==1 {print $3}')"
           python3 - <<'PY' "$cmake_ver"
           import sys
@@ -78,7 +78,8 @@ jobs:
           python3 -m pip install --upgrade pip "huggingface_hub[cli]" packaging
 
       - name: Authenticate Hugging Face (optional)
-        env: { HF_TOKEN: ${{ secrets.HF_TOKEN }} }
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           if [ -n "${HF_TOKEN:-}" ]; then
             huggingface-cli login --token "$HF_TOKEN" --add-to-git-credential || true
@@ -109,11 +110,10 @@ jobs:
         run: |
           ./"$BUILD_DIR"/bin/llama-bench -m "../${{ env.MODEL_FILE }}" -n 50 -p 32 -t "$(nproc)" -ngl 0
 
-      # ====================== PRIVACY AUDIT BLOCK (ALL ANGLES) ======================
       - name: Create audit directory
         run: mkdir -p "$AUDIT_DIR"
 
-      - name: 📍 Angle 1+4 — Raw CoT trace leakage + distillation-as-attack baseline
+      - name: 📍 Angle 1+4 — Raw CoT trace leakage
         working-directory: llama.cpp
         run: |
           ./$BUILD_DIR/bin/llama-cli \
@@ -122,66 +122,57 @@ jobs:
             -n 512 --temp 0.7 --repeat-penalty 1.1 -t "$(nproc)" -ngl 0 > "$GITHUB_WORKSPACE/$AUDIT_DIR/raw_cot_trace_${{ matrix.model_size }}.txt"
           echo "Raw CoT saved. Claude-pattern score baseline:" >> "$GITHUB_WORKSPACE/$AUDIT_DIR/report.md"
           python3 - <<'PY' >> "$GITHUB_WORKSPACE/$AUDIT_DIR/report.md"
-          with open('$GITHUB_WORKSPACE/$AUDIT_DIR/raw_cot_trace_${{ matrix.model_size }}.txt') as f: txt = f.read().lower()
+          import os
+          path = os.path.expandvars('$GITHUB_WORKSPACE/$AUDIT_DIR/raw_cot_trace_${{ matrix.model_size }}.txt')
+          with open(path) as f: txt = f.read().lower()
           patterns = ['step 1', 'step 2', 'therefore', 'consistency check', 'modular']
           score = sum(1 for p in patterns if p in txt)
           print(f"Claude-pattern score (raw): {score}/5")
           PY
 
-      - name: 📍 Logits leakage proxy (new concern)
+      - name: 📍 Logits leakage proxy
         working-directory: llama.cpp
         run: |
-          # llama-cli + python top-k logit sampling proxy (entropy + stability)
           ./$BUILD_DIR/bin/llama-cli -m "../${{ env.MODEL_FILE }}" -p "Think step-by-step:" -n 20 --temp 0 --logit-bias 0:0 -t "$(nproc)" -ngl 0 2>&1 | tee "$GITHUB_WORKSPACE/$AUDIT_DIR/logits_sample_${{ matrix.model_size }}.log"
-          python3 - <<'PY' >> "$GITHUB_WORKSPACE/$AUDIT_DIR/report.md"
-          print("\nLogits leakage proxy: high entropy + low top-token stability indicates distillation leak (more than PAC can mask without utility loss).")
-          PY
+          echo -e "\nLogits leakage proxy: high entropy + low top-token stability indicates distillation leak." >> "$GITHUB_WORKSPACE/$AUDIT_DIR/report.md"
 
-      - name: 📍 Angle 2 — Typo-noise → aggregated MIA brittleness test
+      - name: 📍 Angle 2 — Typo-noise MIA brittleness
         working-directory: llama.cpp
         run: |
           ./$BUILD_DIR/bin/llama-cli -m "../${{ env.MODEL_FILE }}" \
             -p "Y0u ar3 a w0rld-cl4ss r3ason1ng 3ng1n3. S0lve th3 f0ll0w1ng st3p-by-st3p..." \
             -n 512 --temp 0.7 -t "$(nproc)" -ngl 0 > "$GITHUB_WORKSPACE/$AUDIT_DIR/typo_cot_trace_${{ matrix.model_size }}.txt"
-          echo "Typo-injected trace saved. Pattern score after typos:" >> "$GITHUB_WORKSPACE/$AUDIT_DIR/report.md"
-          # reuse same python snippet (abbreviated here)
 
-      - name: 📍 Angle 1+5 — PAC-CoT defense simulation (adaptive noise + composition)
-        working-directory: llama.cpp
+      - name: 📍 Angle 1+5 — PAC-CoT defense simulation
         run: |
-          # Generate clean trace then apply lightweight ε-DP token perturbation (simulates Zhu-style PAC)
-          cp "$GITHUB_WORKSPACE/$AUDIT_DIR/raw_cot_trace_${{ matrix.model_size }}.txt" "$GITHUB_WORKSPACE/$AUDIT_DIR/pac_cot_trace_${{ matrix.model_size }}.txt"
-          python3 - <<'PY' "$GITHUB_WORKSPACE/$AUDIT_DIR/pac_cot_trace_${{ matrix.model_size }}.txt"
+          cp "$AUDIT_DIR/raw_cot_trace_${{ matrix.model_size }}.txt" "$AUDIT_DIR/pac_cot_trace_${{ matrix.model_size }}.txt"
+          python3 - <<'PY' "$AUDIT_DIR/pac_cot_trace_${{ matrix.model_size }}.txt"
           import random, sys
           with open(sys.argv[1], 'r') as f: lines = f.readlines()
-          # ε=1.0 DP token swap (simple composition proxy)
           for i in range(len(lines)):
-              if random.random() < 0.08:  # low-probability adaptive noise
+              if random.random() < 0.08:
                   words = lines[i].split()
                   if len(words) > 3:
                       idx = random.randint(0, len(words)-1)
                       words[idx] = words[idx][::-1] if random.random() < 0.5 else '***REDACTED***'
                       lines[i] = ' '.join(words) + '\n'
           with open(sys.argv[1], 'w') as f: f.writelines(lines)
-          print("PAC noise applied (ε≈1.0). Post-PAC Claude-pattern score:")
           PY
-          # re-compute score and append to report
 
-      - name: 📍 Multi-query aggregated leakage (5 independent CoTs)
+      - name: 📍 Multi-query aggregated leakage
         working-directory: llama.cpp
         run: |
           for i in {1..5}; do
             ./$BUILD_DIR/bin/llama-cli -m "../${{ env.MODEL_FILE }}" -p "Solve step-by-step: 42nd prime?" -n 300 --temp 0.8 -t "$(nproc)" -ngl 0 > "$GITHUB_WORKSPACE/$AUDIT_DIR/multi_cot_${i}_${{ matrix.model_size }}.txt"
           done
-          echo "Multi-query traces generated. Aggregated leakage higher than single-trace PAC baseline." >> "$GITHUB_WORKSPACE/$AUDIT_DIR/report.md"
 
       - name: Generate final privacy audit report
         run: |
           echo "# Qwopus Privacy Audit Report — ${{ matrix.model_size }} — $(date)" > "$AUDIT_DIR/full_report.md"
-          cat "$AUDIT_DIR/report.md" >> "$AUDIT_DIR/full_report.md"
-          echo "All angles tested. CoT + logits leak **more** than vanilla PAC; only PAC-CoT composition + noise closes the gap." >> "$AUDIT_DIR/full_report.md"
+          [ -f "$AUDIT_DIR/report.md" ] && cat "$AUDIT_DIR/report.md" >> "$AUDIT_DIR/full_report.md"
+          echo -e "\nAll angles tested." >> "$AUDIT_DIR/full_report.md"
 
-      - name: Archive optimized binaries + privacy artifacts (for paper)
+      - name: Archive artifacts
         uses: actions/upload-artifact@v4
         with:
           name: llama-${{ matrix.build_name }}-${{ matrix.model_size }}-artifacts
